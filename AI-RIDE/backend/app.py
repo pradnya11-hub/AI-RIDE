@@ -31,6 +31,7 @@ else:
     print("[Twilio] Not configured — running in demo mode (OTP shown on screen)")
 
 import psycopg2
+from psycopg2.extras import RealDictCursor
 from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
@@ -52,7 +53,7 @@ from schemas import (
     RidePublishRequest, RideLocationUpdate, RideStatusUpdate, RideSearchRequest,
     BookingCreate, RelayBookingCreate, BookingStatusUpdate, BookingStartRequest, BookingRateRequest,
     ParcelCreate, ParcelAcceptRequest, ParcelOTPVerify,
-    RecurringScheduleCreate, RecurringSubscribeRequest
+    RecurringScheduleCreate, RecurringSubscribeRequest, DriverAvailabilityRequest
 )
 from recurring import (
     create_recurring_schedule, get_user_recurring_schedules, get_recurring_schedule,
@@ -133,12 +134,23 @@ app.add_middleware(
         "http://127.0.0.1:5500",
         *_extra_origins,
     ],
-    # Local dev on any port, plus Vercel preview and production deployments.
-    allow_origin_regex=r"^(http://(localhost|127\.0\.0\.1|192\.168\.\d+\.\d+|10\.\d+\.\d+\.\d+):\d+|https://.*\.vercel\.app)$",
+    # Local dev on any port, plus Vercel and Render deployments.
+    allow_origin_regex=r"^(http://(localhost|127\.0\.0\.1|192\.168\.\d+\.\d+|10\.\d+\.\d+\.\d+):\d+|https://.*\.vercel\.app|https://.*\.onrender\.com)$",
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+
+@app.middleware("http")
+async def no_cache_frontend_middleware(request: Request, call_next):
+    response = await call_next(request)
+    path = request.url.path
+    if path == "/" or path.endswith((".html", ".js", ".css")):
+        response.headers["Cache-Control"] = "no-cache, no-store, must-revalidate"
+        response.headers["Pragma"] = "no-cache"
+        response.headers["Expires"] = "0"
+    return response
 
 
 @app.exception_handler(Exception)
@@ -154,16 +166,47 @@ async def global_exception_handler(request: Request, exc: Exception):
 
 @app.on_event("startup")
 def startup_event():
-    create_tables()
-    create_ride_tables()
-    create_notifications_table()
-    create_sos_tables()
-    create_parcels_table()
+    try:
+        create_tables()
+        create_ride_tables()
+        create_notifications_table()
+        create_sos_tables()
+        create_parcels_table()
+    except Exception as e:
+        print(f"[STARTUP NOTICE] Table initialization error: {e}")
 
 
-@app.get("/", response_model=dict)
+@app.get("/api", response_model=dict)
 def home():
-    return {"message": "AI Ride Sharing backend is running"}
+    return {"message": "AI Ride Sharing backend is running", "status": "ok"}
+
+
+@app.get("/health")
+def health_check():
+    return {"status": "ok"}
+
+
+@app.get("/health/db")
+def health_db_check():
+    try:
+        from database import get_connection
+        conn = get_connection()
+        with conn.cursor() as cur:
+            cur.execute("SELECT 1;")
+            cur.fetchone()
+        conn.close()
+        return {"status": "ok", "database": "connected"}
+    except Exception as e:
+        print(f"[HEALTH DB ERROR] Database connection failed: {e}")
+        return JSONResponse(
+            status_code=503,
+            content={
+                "status": "error",
+                "database": "disconnected",
+                "detail": f"Could not connect to PostgreSQL database: {str(e)}",
+                "instruction": "Please verify that the current Internal Database URL from Render PostgreSQL is set as the DATABASE_URL environment variable in your Render Web Service."
+            }
+        )
 
 
 @app.websocket("/ws/{user_id}")
@@ -210,8 +253,39 @@ def register_user_info():
 
 
 @app.post("/users/register")
+@app.post("/auth/register")
 def register_user(user: UserCreate):
+    print(f"[AUTH LOG] REGISTER REQUEST RECEIVED - Email: {user.email}, Phone: {user.phone}, Name: {user.name}")
     try:
+        # Step 1: Pre-check duplicate email / phone / government ID
+        from models import get_user_by_email, get_user_by_government_id, get_connection
+        if user.email and get_user_by_email(user.email):
+            print(f"[AUTH LOG] REGISTER CONFLICT - Email {user.email} already exists")
+            raise HTTPException(status_code=409, detail="An account with this email address already exists. Please sign in instead.")
+
+        clean_phone = re.sub(r"\D", "", user.phone.strip()) if user.phone else ""
+        if clean_phone:
+            conn = get_connection()
+            with conn.cursor() as cur:
+                cur.execute("SELECT id FROM users WHERE phone = %s OR phone = %s OR phone = %s",
+                            (user.phone.strip(), clean_phone, f"+91{clean_phone}"))
+                if cur.fetchone():
+                    conn.close()
+                    print(f"[AUTH LOG] REGISTER CONFLICT - Phone {user.phone} already exists")
+                    raise HTTPException(status_code=409, detail="An account with this phone number already exists. Please sign in instead.")
+            conn.close()
+
+        # Pre-check government ID uniqueness (Aadhaar / PAN / DL)
+        if user.government_id:
+            clean_gov = user.government_id.strip().upper().replace(" ", "").replace("-", "")
+            existing_gov = get_user_by_government_id(clean_gov)
+            if existing_gov:
+                print(f"[AUTH LOG] REGISTER CONFLICT - Government ID {clean_gov} already exists")
+                raise HTTPException(
+                    status_code=409,
+                    detail="An account is already registered with this Government ID (Aadhaar/PAN/DL). Each ID can only be used once. Please sign in instead."
+                )
+
         trust_score = calculate_trust_score(
             face_verified=user.face_verified,
             rating=user.rating,
@@ -226,20 +300,41 @@ def register_user(user: UserCreate):
         user_data["trust_score"] = trust_score
         if user.password:
             user_data["password_hash"] = hash_password(user.password)
+            
+        print("[AUTH LOG] DATABASE CONNECTION OK - Creating User...")
         new_user = create_user(user_data)
         # Every account gets a stable, shareable ID such as AR-000042.
         new_user["public_id"] = ensure_public_id(new_user["id"])
         token = create_access_token({"sub": str(new_user["id"]), "email": new_user.get("email"), "id": new_user["id"]})
+        
         # Return safe dict — never expose password_hash
         safe = {k: (str(v) if hasattr(v, 'isoformat') else v)
                 for k, v in new_user.items() if k != "password_hash"}
         safe["token"] = token
         safe["access_token"] = token
+        safe["user"] = safe.copy()  # Both top-level and "user" subkey available
+        
+        print(f"[AUTH LOG] REGISTER SUCCESS - User ID: {new_user['id']}, Public ID: {new_user['public_id']}")
         return JSONResponse(content=jsonable_encoder(safe))
-    except psycopg2.errors.UniqueViolation as e:
-        raise HTTPException(status_code=400, detail="An account with this email or Government ID already exists.")
-    except psycopg2.Error as e:
-        raise HTTPException(status_code=500, detail=f"Database error: {str(e)}")
+    except HTTPException:
+        raise
+    except Exception as e:
+        err_str = str(e).lower()
+        is_unique = "unique" in err_str or "duplicate" in err_str or "already exists" in err_str or isinstance(e, psycopg2.errors.UniqueViolation)
+        if is_unique:
+            print(f"[AUTH LOG] REGISTER FAILED - UniqueViolation: {err_str}")
+            if "government_id" in err_str:
+                detail = "An account is already registered with this Government ID (Aadhaar/PAN/DL). Each ID can only be used once. Please sign in instead."
+            elif "email" in err_str:
+                detail = "An account with this email address already exists. Please sign in instead."
+            elif "phone" in err_str:
+                detail = "An account with this phone number already exists. Please sign in instead."
+            else:
+                detail = "An account with these details already exists. Please sign in instead."
+            raise HTTPException(status_code=409, detail=detail)
+        print(f"[AUTH LOG] REGISTER ERROR: {str(e)}")
+        traceback.print_exc()
+        raise HTTPException(status_code=500, detail=f"Registration error: {str(e)}")
 
 
 # ── Auth endpoints ─────────────────────────────────────────────────────────
@@ -308,21 +403,56 @@ def verify_otp(req: OTPVerify):
 
 @app.post("/auth/login")
 def login(req: LoginRequest):
-    from models import get_user_by_email
-    user = get_user_by_email(req.email)
-    if not user:
-        raise HTTPException(status_code=401, detail="No account found with this email.")
-    stored_hash = user.get("password_hash")
-    if not stored_hash or not verify_password(req.password, stored_hash):
-        raise HTTPException(status_code=401, detail="Incorrect password.")
-    # Return user without password hash
-    user.pop("password_hash", None)
-    user["public_id"] = ensure_public_id(user["id"])
-    token = create_access_token({"sub": str(user["id"]), "email": user.get("email"), "id": user["id"]})
-    safe = {k: (str(v) if hasattr(v, 'isoformat') else v) for k, v in user.items()}
-    safe["token"] = token
-    safe["access_token"] = token
-    return jsonable_encoder(safe)
+    print(f"[AUTH LOG] LOGIN REQUEST RECEIVED for identifier: {req.email}")
+    try:
+        from models import get_user_by_email, get_connection
+        user = get_user_by_email(req.email)
+        
+        # If not found by email, try phone lookup
+        if not user:
+            clean_phone = re.sub(r"\D", "", req.email.strip())
+            if len(clean_phone) >= 8:
+                try:
+                    conn = get_connection()
+                    print("[AUTH LOG] DATABASE CONNECTION OK for phone lookup")
+                    with conn.cursor() as cur:
+                        cur.execute("SELECT * FROM users WHERE phone = %s OR phone = %s OR phone = %s", 
+                                    (req.email.strip(), clean_phone, f"+91{clean_phone}"))
+                        row = cur.fetchone()
+                        if row:
+                            colnames = [desc[0] for desc in cur.description]
+                            user = dict(zip(colnames, row))
+                    conn.close()
+                except Exception as ex:
+                    print(f"[AUTH LOG] Phone lookup error: {ex}")
+
+        if not user:
+            print(f"[AUTH LOG] LOGIN FAILED - User not found for identifier: {req.email}")
+            raise HTTPException(status_code=401, detail="Invalid email or password.")
+
+        print(f"[AUTH LOG] USER FOUND - ID: {user.get('id')}, Name: {user.get('name')}")
+        stored_hash = user.get("password_hash")
+        if not stored_hash or not verify_password(req.password, stored_hash):
+            print(f"[AUTH LOG] LOGIN FAILED - Incorrect password for user ID: {user.get('id')}")
+            raise HTTPException(status_code=401, detail="Invalid email or password.")
+            
+        print(f"[AUTH LOG] PASSWORD VERIFIED for user ID: {user.get('id')}")
+        user.pop("password_hash", None)
+        user["public_id"] = ensure_public_id(user["id"])
+        token = create_access_token({"sub": str(user["id"]), "email": user.get("email"), "id": user["id"]})
+        safe = {k: (str(v) if hasattr(v, 'isoformat') else v) for k, v in user.items()}
+        safe["token"] = token
+        safe["access_token"] = token
+        safe["user"] = safe.copy()  # Both top-level and "user" subkey available
+        
+        print(f"[AUTH LOG] LOGIN SUCCESSFUL - Returning token for user ID: {user['id']}")
+        return JSONResponse(content=jsonable_encoder(safe))
+    except HTTPException:
+        raise
+    except Exception as e:
+        print(f"[AUTH LOG] LOGIN ERROR: {e}")
+        traceback.print_exc()
+        raise HTTPException(status_code=500, detail=f"Login error: {str(e)}")
 
 
 @app.get("/users/{user_id}")
@@ -373,6 +503,11 @@ def get_user_trust_score_profile(user_id: int):
             "rating": user.get("rating", 0.0),
             "completed_deliveries": user.get("completed_deliveries", 0),
             "cancellation_count": user.get("cancellation_count", 0),
+            "total_bookings": user.get("total_bookings", 0),
+            "total_cancellations": user.get("total_cancellations", 0),
+            "late_cancellations": user.get("late_cancellations", 0),
+            "cancellation_rate": user.get("cancellation_rate", 0.0),
+            "is_cancellation_flagged": user.get("is_cancellation_flagged", False),
             "delivery_success_rate": success_rate,
             "route_deviation_count": user.get("route_deviation_count", 0),
             "report_count": user.get("report_count", 0),
@@ -582,6 +717,33 @@ def push_ride_location(ride_id: int, req: RideLocationUpdate):
             deviation_info["sos_alert"] = sos_res
 
     ride["route_deviation"] = deviation_info
+
+    # Broadcast live GPS update to passengers on active bookings for this ride
+    try:
+        conn = get_connection()
+        with conn.cursor() as cursor:
+            cursor.execute(
+                "SELECT id, passenger_id FROM bookings WHERE ride_id = %s AND status IN ('accepted', 'ongoing');",
+                (ride_id,),
+            )
+            active_b = cursor.fetchall()
+        conn.close()
+        for b_id, pax_id in active_b:
+            if pax_id:
+                try:
+                    loop = asyncio.get_running_loop()
+                    loop.create_task(manager.broadcast_to_user(pax_id, {
+                        "type": "location_update",
+                        "booking_id": b_id,
+                        "ride_id": ride_id,
+                        "latitude": req.latitude,
+                        "longitude": req.longitude,
+                    }))
+                except RuntimeError:
+                    pass
+    except Exception as e:
+        print(f"[WS LOCATION] Non-blocking broadcast error: {e}")
+
     return ride
 
 
@@ -600,6 +762,13 @@ def get_ride_cost_split(ride_id: int, shared_distance_m: Optional[float] = None)
         vehicle_type=ride.get("vehicle_type", "car")
     )
     return split
+
+
+@app.get("/platform/revenue")
+def get_platform_revenue_endpoint():
+    """Returns platform 5% commission statistics, revenue ledger, and monetization breakdown."""
+    from models import get_platform_revenue_summary
+    return get_platform_revenue_summary()
 
 
 @app.post("/payments/create-session")
@@ -638,6 +807,79 @@ def set_ride_status(ride_id: int, req: RideStatusUpdate):
     return ride
 
 
+# ── Driver / Rider Availability Management ────────────────────────────────
+
+@app.post("/riders/{user_id}/availability")
+def set_driver_availability(user_id: int, req: DriverAvailabilityRequest):
+    """Toggle driver online/offline availability and update live position."""
+    user = get_user(user_id)
+    if not user:
+        raise HTTPException(status_code=404, detail="User not found")
+    conn = get_connection()
+    try:
+        with conn.cursor() as cur:
+            updates = ["is_available = %s"]
+            vals = [req.is_available]
+            if req.current_lat is not None:
+                updates.append("current_lat = %s")
+                vals.append(req.current_lat)
+            if req.current_lng is not None:
+                updates.append("current_lng = %s")
+                vals.append(req.current_lng)
+            if req.current_location is not None:
+                updates.append("current_location = %s")
+                vals.append(req.current_location)
+            vals.append(user_id)
+            cur.execute(f"UPDATE users SET {', '.join(updates)} WHERE id = %s", tuple(vals))
+            
+            # Keep rides table in sync:
+            if not req.is_available:
+                cur.execute("UPDATE rides SET status = 'paused' WHERE rider_id = %s AND status = 'available'", (user_id,))
+            else:
+                cur.execute("UPDATE rides SET status = 'available' WHERE rider_id = %s AND status = 'paused'", (user_id,))
+        conn.commit()
+    finally:
+        conn.close()
+    return {"user_id": user_id, "is_available": req.is_available, "status": "online" if req.is_available else "offline"}
+
+
+@app.get("/riders/{user_id}/availability")
+def get_driver_availability(user_id: int):
+    """Retrieve driver's current availability status and location."""
+    user = get_user(user_id)
+    if not user:
+        raise HTTPException(status_code=404, detail="User not found")
+    return {
+        "user_id": user_id,
+        "is_available": bool(user.get("is_available", True)),
+        "current_lat": user.get("current_lat"),
+        "current_lng": user.get("current_lng"),
+        "current_location": user.get("current_location")
+    }
+
+
+@app.get("/riders/available")
+def get_available_drivers():
+    """Returns all active, online drivers/riders from the database dynamically."""
+    conn = get_connection()
+    try:
+        with conn.cursor(cursor_factory=RealDictCursor) as cur:
+            cur.execute("""
+                SELECT id, name, public_id, phone, email, gender, role, vehicle_type, vehicle_number,
+                       is_available, account_status, current_location, current_lat, current_lng,
+                       trust_score, rating
+                FROM users
+                WHERE (role IN ('driver', 'rider', 'both') OR role IS NULL)
+                  AND COALESCE(is_available, TRUE) = TRUE
+                  AND COALESCE(account_status, 'active') = 'active'
+                ORDER BY id DESC
+            """)
+            drivers = cur.fetchall()
+            return {"drivers": [dict(d) for d in drivers], "count": len(drivers)}
+    finally:
+        conn.close()
+
+
 # ── Passenger portal ───────────────────────────────────────────────────────
 
 @app.post("/rides/search")
@@ -655,7 +897,7 @@ def search_rides(req: RideSearchRequest):
         if req.passenger_id and ride.get("rider_id") == req.passenger_id:
             continue
         is_women_only = bool(ride.get("women_only", False))
-        if is_women_only and passenger_gender != "female":
+        if is_women_only and passenger_gender == "male":
             continue
         if req.women_only_filter and not is_women_only:
             continue
@@ -717,7 +959,10 @@ def book_ride(req: BookingCreate):
     data["overlap_score"] = score["overlap_score"]
     data["detour_m"] = score["detour_m"]
 
-    booking = create_booking(data)
+    try:
+        booking = create_booking(data)
+    except ValueError as e:
+        raise HTTPException(status_code=409, detail=str(e))
     if not booking:
         raise HTTPException(status_code=400, detail="Not enough seats available on this ride.")
     return get_booking(booking["id"])
@@ -808,10 +1053,20 @@ def list_rider_bookings(rider_id: int):
 
 
 @app.get("/bookings/{booking_id}")
-def read_booking(booking_id: int):
+def read_booking(booking_id: int, request: Request):
     booking = get_booking(booking_id)
     if not booking:
         raise HTTPException(status_code=404, detail="Booking not found.")
+    auth_header = request.headers.get("authorization", "")
+    if auth_header.lower().startswith("bearer "):
+        token = auth_header.split(" ", 1)[1].strip()
+        payload = decode_access_token(token)
+        if payload and payload.get("id") is not None:
+            uid = int(payload["id"])
+            if uid not in (int(booking["passenger_id"]), int(booking["rider_id"])):
+                raise HTTPException(status_code=403, detail="You do not have permission to view this booking.")
+            if uid == int(booking["rider_id"]):
+                booking.pop("otp", None)
     return booking
 
 
@@ -851,12 +1106,54 @@ async def send_chat_message(booking_id: int, req: dict):
     return saved_msg
 
 
+@app.get("/bookings/{booking_id}/cancellation-preview")
+def get_booking_cancellation_preview(booking_id: int, user_id: Optional[int] = None):
+    try:
+        from cancellation import get_cancellation_preview
+        return get_cancellation_preview(booking_id, user_id)
+    except ValueError as e:
+        raise HTTPException(status_code=404, detail=str(e))
+
+
+@app.post("/bookings/{booking_id}/cancel")
+def cancel_booking_endpoint(booking_id: int, payload: dict):
+    user_id = payload.get("user_id")
+    reason = payload.get("reason", "Change of plans")
+    cancelled_by = payload.get("cancelled_by", "passenger")
+
+    if not user_id:
+        raise HTTPException(status_code=400, detail="user_id is required.")
+
+    try:
+        from cancellation import execute_cancellation
+        result = execute_cancellation(booking_id, int(user_id), reason=reason, cancelled_by=cancelled_by)
+        return result
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+
 @app.post("/bookings/{booking_id}/status")
-def set_booking_status(booking_id: int, req: BookingStatusUpdate):
+def set_booking_status(booking_id: int, req: BookingStatusUpdate, request: Request):
     allowed = {"pending", "accepted", "rejected", "cancelled"}
     if req.status not in allowed:
         raise HTTPException(status_code=400, detail=f"Status must be one of {sorted(allowed)}.")
-    booking = update_booking_status(booking_id, req.status)
+    auth_header = request.headers.get("authorization", "")
+    if auth_header.lower().startswith("bearer "):
+        token = auth_header.split(" ", 1)[1].strip()
+        payload = decode_access_token(token)
+        if payload and payload.get("id") is not None:
+            uid = int(payload["id"])
+            existing = get_booking(booking_id)
+            if not existing:
+                raise HTTPException(status_code=404, detail="Booking not found.")
+            if req.status in ("accepted", "rejected") and uid != int(existing["rider_id"]):
+                raise HTTPException(status_code=403, detail="Only the ride owner can accept or reject this booking.")
+            if uid not in (int(existing["passenger_id"]), int(existing["rider_id"])):
+                raise HTTPException(status_code=403, detail="Not authorized to update this booking.")
+    try:
+        booking = update_booking_status(booking_id, req.status)
+    except ValueError as e:
+        raise HTTPException(status_code=409, detail=str(e))
     if not booking:
         raise HTTPException(status_code=404, detail="Booking not found.")
     return booking
@@ -880,8 +1177,15 @@ def finish_booking(booking_id: int):
 
 
 @app.post("/bookings/{booking_id}/pay")
-def settle_booking(booking_id: int):
-    booking, error = pay_booking(booking_id)
+async def settle_booking(booking_id: int, request: Request):
+    payment_method = "wallet"
+    try:
+        body = await request.json()
+        if isinstance(body, dict) and body.get("payment_method"):
+            payment_method = str(body["payment_method"]).lower()
+    except Exception:
+        pass
+    booking, error = pay_booking(booking_id, payment_method=payment_method)
     if error:
         raise HTTPException(status_code=400, detail=error)
     return booking
@@ -983,7 +1287,7 @@ def delete_notification_endpoint(notification_id: int):
         raise HTTPException(status_code=400, detail="Failed to delete notification.")
     return {"success": True}
 
-
+  
 @app.post("/notifications/clear/{user_id}")
 @app.delete("/notifications/clear/{user_id}")
 def clear_notifications_endpoint(user_id: int):
@@ -1172,3 +1476,17 @@ def calculate_cost_breakdown_endpoint(req: dict):
     is_parcel = bool(req.get("is_parcel", False))
     actual_fare = float(req.get("actual_fare")) if req.get("actual_fare") is not None else None
     return calculate_cost_savings(distance_m=dist_m, vehicle_type=vehicle, seats=seats, is_parcel=is_parcel, actual_fare=actual_fare)
+
+
+# ── Mount Frontend Static Web Application ─────────────────────────────────────
+from fastapi.staticfiles import StaticFiles
+
+_fe_candidates = [
+    os.path.abspath(os.path.join(os.path.dirname(__file__), "frontend")),
+    os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "frontend")),
+]
+_frontend_path = next((p for p in _fe_candidates if os.path.isdir(p) and os.path.exists(os.path.join(p, "index.html"))), None)
+
+if _frontend_path:
+    app.mount("/", StaticFiles(directory=_frontend_path, html=True), name="frontend")
+

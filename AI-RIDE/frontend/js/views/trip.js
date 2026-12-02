@@ -90,7 +90,7 @@ export default function tripView(container, query) {
   const bodyNode = container.querySelector('[data-body]');
   const etaNode = container.querySelector('[data-eta]');
 
-  const isRider = () => booking && booking.rider_id === user.id;
+  const isRider = () => booking && Number(booking.rider_id) === Number(user.id);
 
   /** Straight-line pickup→drop, in metres — the booking row stores no distance. */
   function legDistance() {
@@ -259,30 +259,36 @@ export default function tripView(container, query) {
                      class="otp-input" placeholder="0000" required>
               <span class="helper">The passenger can read it from their screen.</span>
             </div>
-            <button class="btn btn-primary btn-block btn-lg" type="submit">
-              ${icon('navigation', 18)} Start ride
-            </button>
+            <div class="trip-actions">
+              <button class="btn" type="button" data-locate>${icon('crosshair', 16)} Share live GPS</button>
+              <button class="btn btn-primary btn-lg" type="submit">
+                ${icon('navigation', 18)} Start Trip (On Trip)
+              </button>
+            </div>
           </form>
         `;
       }
       if (status === 'ongoing') {
         return `
-          <p class="small" style="margin:0 0 var(--space-3)">Trip running. End it once you drop them at ${escapeHtml(booking.dropoff)}.</p>
+          <p class="small" style="margin:0 0 var(--space-3)">Trip running. Confirm drop-off once you reach ${escapeHtml(booking.dropoff)}.</p>
           <div class="trip-actions">
             <button class="btn" data-locate>${icon('crosshair', 16)} Update my position</button>
-            <button class="btn btn-primary" data-complete>${icon('check', 16)} End ride</button>
+            <button class="btn btn-primary" data-complete>${icon('check', 16)} Confirm Drop-Off (Dropped)</button>
           </div>
         `;
       }
       if (status === 'completed') {
         return `
-          <div class="trip-done">
+          <div class="trip-done" style="margin-bottom:var(--space-3)">
             ${icon('clock', 20)}
             <div>
               <strong>Waiting for payment</strong>
               <p class="xsmall muted" style="margin:0">${escapeHtml(booking.passenger_name)} owes ${rupees(booking.fare)} for the shared distance.</p>
             </div>
           </div>
+          <button class="btn btn-primary btn-block" data-confirm-cash-pay>
+            ${icon('check', 16)} Confirm Cash / UPI Payment Received (Mark Paid)
+          </button>
         `;
       }
       return ratingForm('rider');
@@ -332,9 +338,20 @@ export default function tripView(container, query) {
           </div>
           <button class="btn btn-primary btn-lg" data-pay>${icon('wallet', 18)} Pay from wallet</button>
         </div>
-        <p class="xsmall muted" style="margin:var(--space-3) 0 0">
-          Cost share only — no commission is taken. Top up in <a href="#/profile">your profile</a> if the balance is short.
-        </p>
+        <button class="btn btn-outline btn-block" data-topup-and-pay style="margin-top:var(--space-2)">
+          ${icon('plus', 16)} Instant Top-Up (${rupees(booking.fare)}) & Pay Now
+        </button>
+        <div class="xsmall muted" style="margin:var(--space-3) 0 0; display:flex; flex-direction:column; gap:4px">
+          <div style="display:flex; justify-content:space-between">
+            <span>Rider fuel recovery (95%):</span>
+            <strong>${rupees(Math.round(booking.fare * 0.95))}</strong>
+          </div>
+          <div style="display:flex; justify-content:space-between">
+            <span>Platform safety & infra fee (5%):</span>
+            <strong>${rupees(Math.max(1, Math.round(booking.fare * 0.05)))}</strong>
+          </div>
+          <span style="margin-top:2px">Top up in <a href="#/profile">your profile</a> if balance is short.</span>
+        </div>
       `;
     }
     return ratingForm('passenger');
@@ -342,7 +359,7 @@ export default function tripView(container, query) {
 
   function render() {
     renderRail();
-    const dev = rideData?.route_deviation;
+    const dev = booking?.route_deviation;
     const deviationBanner = dev && dev.is_deviated ? `
       <div class="${dev.is_critical ? 'off-route-banner-critical' : 'off-route-banner-warning'}" style="margin-bottom:var(--space-4)">
         ${escapeHtml(dev.message || `⚠️ Vehicle off-route by ${dev.deviation_distance_m}m`)}
@@ -374,6 +391,13 @@ export default function tripView(container, query) {
 
     bodyNode.querySelectorAll('[data-status]').forEach((button) => {
       button.addEventListener('click', async () => {
+        if (button.dataset.status === 'cancelled') {
+          const { showCancellationModal } = await import('../components/cancellation-modal.js');
+          showCancellationModal(booking.id, async () => {
+            await refresh();
+          }, isRider() ? 'rider' : 'passenger');
+          return;
+        }
         setBusy(button, true, 'Saving…');
         try {
           await api.updateBookingStatus(booking.id, button.dataset.status);
@@ -389,10 +413,17 @@ export default function tripView(container, query) {
     bodyNode.querySelector('[data-otp-form]')?.addEventListener('submit', async (event) => {
       event.preventDefault();
       const input = bodyNode.querySelector('#otp-input');
+      const code = input.value.replace(/\D/g, '').trim();
+      if (code.length !== 4) {
+        toast('Enter the 4-digit start code from the passenger', 'error');
+        input.setAttribute('aria-invalid', 'true');
+        input.focus();
+        return;
+      }
       const button = event.currentTarget.querySelector('button[type="submit"]');
       setBusy(button, true, 'Checking…');
       try {
-        await api.startBooking(booking.id, input.value.trim());
+        await api.startBooking(booking.id, code);
         toast('Code verified — ride started', 'success');
         await refresh();
       } catch (error) {
@@ -419,8 +450,36 @@ export default function tripView(container, query) {
       const button = event.currentTarget;
       setBusy(button, true, 'Paying…');
       try {
-        await api.payBooking(booking.id);
+        await api.payBooking(booking.id, 'wallet');
         toast('Paid — thanks for sharing the road', 'success');
+        await refresh();
+      } catch (error) {
+        toast(error.message, 'error');
+        setBusy(button, false);
+      }
+    });
+
+    bodyNode.querySelector('[data-topup-and-pay]')?.addEventListener('click', async (event) => {
+      const button = event.currentTarget;
+      setBusy(button, true, 'Processing…');
+      try {
+        const fareAmount = Math.max(1, Math.ceil(Number(booking.fare || 0)));
+        await api.deposit(user.id, fareAmount);
+        await api.payBooking(booking.id, 'wallet');
+        toast('Wallet topped up & Paid — trip settled!', 'success');
+        await refresh();
+      } catch (error) {
+        toast(error.message, 'error');
+        setBusy(button, false);
+      }
+    });
+
+    bodyNode.querySelector('[data-confirm-cash-pay]')?.addEventListener('click', async (event) => {
+      const button = event.currentTarget;
+      setBusy(button, true, 'Confirming…');
+      try {
+        await api.payBooking(booking.id, 'cash');
+        toast('Payment confirmed — trip marked Paid!', 'success');
         await refresh();
       } catch (error) {
         toast(error.message, 'error');
@@ -650,41 +709,111 @@ export default function tripView(container, query) {
   async function refresh(redraw = true) {
     try {
       const fresh = await api.booking(bookingId);
+      if (Number(fresh.passenger_id) !== Number(user.id) && Number(fresh.rider_id) !== Number(user.id)) {
+        if (timer) { clearInterval(timer); timer = null; }
+        bodyNode.innerHTML = `
+          <div class="card" style="max-width:480px;margin:var(--space-6) auto;text-align:center;padding:var(--space-5)">
+            <div style="font-size:36px;margin-bottom:var(--space-2)">🔒</div>
+            <h3 style="margin-bottom:var(--space-2)">Access Denied</h3>
+            <p class="small muted" style="margin-bottom:var(--space-4)">
+              This booking (#${escapeHtml(String(bookingId))}) does not belong to your account.
+            </p>
+            <button class="btn btn-primary" data-go="/bookings">${icon('ticket', 16)} My Trips</button>
+          </div>
+        `;
+        bodyNode.querySelector('[data-go]')?.addEventListener('click', (e) => {
+          navigate(e.currentTarget.dataset.go);
+        });
+        return;
+      }
+
       const changed = !booking || booking.status !== fresh.status;
       booking = fresh;
       if (redraw || changed) {
         tripMap.draw(booking);
-      } else {
-        tripMap.moveVehicle(Number(booking.current_lat), Number(booking.current_lng));
+      } else if (booking.current_lat != null && booking.current_lng != null) {
+        tripMap.moveVehicle(Number(booking.current_lat), Number(booking.current_lng), booking);
       }
-      render();
+
+      // Do not wipe out the OTP or rating input while the user is typing
+      const activeId = document.activeElement?.id;
+      const otpVal = bodyNode.querySelector('#otp-input')?.value?.trim() || '';
+      const reviewVal = bodyNode.querySelector('#review')?.value?.trim() || '';
+      const isTyping = !redraw && !changed && (
+        activeId === 'otp-input' || activeId === 'review' || otpVal.length > 0 || reviewVal.length > 0
+      );
+      if (!isTyping) {
+        render();
+      }
     } catch (error) {
-      if (timer) {
-        clearInterval(timer);
-        timer = null;
+      console.error('[LiveTrip] refresh error:', error);
+      const isNotFound = error?.status === 404;
+      const isForbidden = error?.status === 403;
+      if (isNotFound || isForbidden) {
+        if (timer) {
+          clearInterval(timer);
+          timer = null;
+        }
+        bodyNode.innerHTML = `
+          <div class="card" style="max-width:480px;margin:var(--space-6) auto;text-align:center;padding:var(--space-5)">
+            <div style="font-size:36px;margin-bottom:var(--space-2)">${isForbidden ? '🔒' : '🎫'}</div>
+            <h3 style="margin-bottom:var(--space-2)">${isForbidden ? 'Access Denied' : 'Trip Not Found'}</h3>
+            <p class="small muted" style="margin-bottom:var(--space-4)">
+              ${isForbidden
+                ? `This booking (#${escapeHtml(String(bookingId))}) does not belong to your account.`
+                : `No active booking found for ID #${escapeHtml(String(bookingId))}. It may have been closed or cancelled.`}
+            </p>
+            <button class="btn btn-primary" data-go="/passenger">${icon('search', 16)} Find Rides</button>
+          </div>
+        `;
+        bodyNode.querySelector('[data-go]')?.addEventListener('click', (e) => {
+          navigate(e.currentTarget.dataset.go);
+        });
+      } else {
+        bodyNode.innerHTML = `
+          <div class="card" style="max-width:480px;margin:var(--space-6) auto;text-align:center;padding:var(--space-5)">
+            <div style="font-size:36px;margin-bottom:var(--space-2)">⚠️</div>
+            <h3 style="margin-bottom:var(--space-2)">Could not load trip</h3>
+            <p class="small muted" style="margin-bottom:var(--space-4)">
+              ${escapeHtml(error?.message || 'Unexpected error while loading trip details.')}
+            </p>
+            <button class="btn btn-primary" data-retry>${icon('refresh', 16)} Retry</button>
+          </div>
+        `;
+        bodyNode.querySelector('[data-retry]')?.addEventListener('click', () => refresh(true));
       }
-      bodyNode.innerHTML = `
-        <div class="card" style="max-width:480px;margin:var(--space-6) auto;text-align:center;padding:var(--space-5)">
-          <div style="font-size:36px;margin-bottom:var(--space-2)">🎫</div>
-          <h3 style="margin-bottom:var(--space-2)">Trip Not Found</h3>
-          <p class="small muted" style="margin-bottom:var(--space-4)">
-            No active booking found for ID #${escapeHtml(String(bookingId))}. It may have been closed or cancelled.
-          </p>
-          <button class="btn btn-primary" data-go="/passenger">${icon('search', 16)} Find Rides</button>
-        </div>
-      `;
-      bodyNode.querySelector('[data-go]')?.addEventListener('click', (e) => {
-        navigate(e.currentTarget.dataset.go);
-      });
     }
   }
 
+  let tripWs = null;
+  try {
+    const wsUrl = API_BASE_URL.replace(/^http/, 'ws') + `/ws/${user.id}`;
+    tripWs = new WebSocket(wsUrl);
+    tripWs.onmessage = (event) => {
+      try {
+        const data = JSON.parse(event.data);
+        if (Number(data.booking_id) === Number(bookingId)) {
+          if (data.type === 'location_update' && booking) {
+            booking.current_lat = data.latitude;
+            booking.current_lng = data.longitude;
+            tripMap.moveVehicle(Number(data.latitude), Number(data.longitude), booking);
+          } else {
+            refresh(false);
+          }
+        }
+      } catch { /* ignore malformed ws frame */ }
+    };
+  } catch { /* fallback to polling */ }
+
   refresh();
-  timer = setInterval(() => refresh(false), 8000);
+  timer = setInterval(() => refresh(false), 4000);
 
   return {
     destroy() {
       closeLiveChatModal();
+      if (tripWs) {
+        try { tripWs.close(); } catch {}
+      }
       clearInterval(timer);
       tripMap.destroy();
       map.remove();

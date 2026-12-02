@@ -116,6 +116,55 @@ def create_tables():
             "ALTER TABLE users ADD COLUMN IF NOT EXISTS emergency_contact_name TEXT;",
             "ALTER TABLE users ADD COLUMN IF NOT EXISTS emergency_contact_phone TEXT;",
             "ALTER TABLE users ADD COLUMN IF NOT EXISTS gender TEXT DEFAULT 'unspecified';",
+            "ALTER TABLE users ADD COLUMN IF NOT EXISTS role TEXT DEFAULT 'both';",
+            "ALTER TABLE users ADD COLUMN IF NOT EXISTS vehicle_type TEXT DEFAULT 'car';",
+            "ALTER TABLE users ADD COLUMN IF NOT EXISTS vehicle_number TEXT;",
+            "ALTER TABLE users ADD COLUMN IF NOT EXISTS is_available BOOLEAN DEFAULT TRUE;",
+            "ALTER TABLE users ADD COLUMN IF NOT EXISTS account_status TEXT DEFAULT 'active';",
+            "ALTER TABLE users ADD COLUMN IF NOT EXISTS current_location TEXT;",
+            "ALTER TABLE users ADD COLUMN IF NOT EXISTS current_lat REAL;",
+            "ALTER TABLE users ADD COLUMN IF NOT EXISTS current_lng REAL;",
+            "ALTER TABLE users ADD COLUMN IF NOT EXISTS total_bookings INTEGER DEFAULT 0;",
+            "ALTER TABLE users ADD COLUMN IF NOT EXISTS total_cancellations INTEGER DEFAULT 0;",
+            "ALTER TABLE users ADD COLUMN IF NOT EXISTS late_cancellations INTEGER DEFAULT 0;",
+            "ALTER TABLE users ADD COLUMN IF NOT EXISTS no_shows INTEGER DEFAULT 0;",
+            "ALTER TABLE users ADD COLUMN IF NOT EXISTS cancellation_rate REAL DEFAULT 0.0;",
+            "ALTER TABLE users ADD COLUMN IF NOT EXISTS is_cancellation_flagged BOOLEAN DEFAULT FALSE;",
+            "ALTER TABLE bookings ADD COLUMN IF NOT EXISTS cancellation_fee REAL DEFAULT 0.0;",
+            "ALTER TABLE bookings ADD COLUMN IF NOT EXISTS refund_amount REAL DEFAULT 0.0;",
+            "ALTER TABLE bookings ADD COLUMN IF NOT EXISTS cancelled_at TIMESTAMPTZ;",
+            "ALTER TABLE bookings ADD COLUMN IF NOT EXISTS cancellation_reason TEXT;",
+            "ALTER TABLE bookings ADD COLUMN IF NOT EXISTS cancelled_by TEXT DEFAULT 'passenger';",
+            "ALTER TABLE bookings ADD COLUMN IF NOT EXISTS platform_fee REAL DEFAULT 0.0;",
+            "ALTER TABLE bookings ADD COLUMN IF NOT EXISTS rider_payout REAL DEFAULT 0.0;",
+            "ALTER TABLE parcels ADD COLUMN IF NOT EXISTS platform_fee REAL DEFAULT 0.0;",
+            "ALTER TABLE parcels ADD COLUMN IF NOT EXISTS rider_payout REAL DEFAULT 0.0;",
+            """CREATE TABLE IF NOT EXISTS platform_revenue (
+                id SERIAL PRIMARY KEY,
+                source_type TEXT NOT NULL,
+                source_id INTEGER NOT NULL,
+                user_id INTEGER REFERENCES users(id) ON DELETE SET NULL,
+                gross_amount REAL NOT NULL,
+                platform_fee REAL NOT NULL,
+                commission_percent REAL DEFAULT 5.0,
+                created_at TIMESTAMPTZ DEFAULT NOW()
+            );""",
+            "CREATE INDEX IF NOT EXISTS idx_platform_revenue_source ON platform_revenue(source_type, source_id);",
+            """CREATE TABLE IF NOT EXISTS cancellation_history (
+                id SERIAL PRIMARY KEY,
+                booking_id INTEGER REFERENCES bookings(id) ON DELETE CASCADE,
+                user_id INTEGER REFERENCES users(id) ON DELETE CASCADE,
+                ride_id INTEGER REFERENCES rides(id) ON DELETE CASCADE,
+                booking_amount REAL DEFAULT 0.0,
+                cancellation_fee REAL DEFAULT 0.0,
+                refund_amount REAL DEFAULT 0.0,
+                cancelled_at TIMESTAMPTZ DEFAULT NOW(),
+                reason TEXT,
+                cancelled_by TEXT DEFAULT 'passenger',
+                created_at TIMESTAMPTZ DEFAULT NOW()
+            );""",
+            "CREATE INDEX IF NOT EXISTS idx_canc_hist_booking ON cancellation_history(booking_id);",
+            "CREATE INDEX IF NOT EXISTS idx_canc_hist_user ON cancellation_history(user_id);",
         ]
         for migration in migrations:
             try:
@@ -171,9 +220,10 @@ def create_user(user_data: dict) -> dict:
                     name, email, government_id, face_verified, rating,
                     delivery_success_rate, cancellation_count, trust_score,
                     password_hash, dob, title, phone, completed_deliveries,
-                    route_deviation_count, report_count, response_time_minutes, gender
+                    route_deviation_count, report_count, response_time_minutes, gender,
+                    role, vehicle_type, vehicle_number, is_available, account_status, current_location
                 )
-                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
                 ON CONFLICT (government_id) DO UPDATE
                     SET name                  = EXCLUDED.name,
                         email                 = EXCLUDED.email,
@@ -190,7 +240,13 @@ def create_user(user_data: dict) -> dict:
                         route_deviation_count = EXCLUDED.route_deviation_count,
                         report_count          = EXCLUDED.report_count,
                         response_time_minutes = EXCLUDED.response_time_minutes,
-                        gender                = COALESCE(EXCLUDED.gender, users.gender)
+                        gender                = COALESCE(EXCLUDED.gender, users.gender),
+                        role                  = COALESCE(EXCLUDED.role, users.role),
+                        vehicle_type          = COALESCE(EXCLUDED.vehicle_type, users.vehicle_type),
+                        vehicle_number        = COALESCE(EXCLUDED.vehicle_number, users.vehicle_number),
+                        is_available          = COALESCE(EXCLUDED.is_available, users.is_available),
+                        account_status        = COALESCE(EXCLUDED.account_status, users.account_status),
+                        current_location      = COALESCE(EXCLUDED.current_location, users.current_location)
                 RETURNING *;
                 """,
                 (
@@ -211,6 +267,12 @@ def create_user(user_data: dict) -> dict:
                     user_data.get("report_count", 0),
                     user_data.get("response_time_minutes", 10.0),
                     user_data.get("gender", "unspecified"),
+                    user_data.get("role", "both"),
+                    user_data.get("vehicle_type", "car"),
+                    user_data.get("vehicle_number"),
+                    user_data.get("is_available", True),
+                    user_data.get("account_status", "active"),
+                    user_data.get("current_location"),
                 ),
             )
             user = cursor.fetchone()
@@ -543,3 +605,62 @@ def get_trip_chat_messages(booking_id: int) -> list[dict]:
         rows = cursor.fetchall()
     conn.close()
     return [dict(r) for r in rows]
+
+
+def record_platform_revenue(source_type: str, source_id: int, user_id: int, gross_amount: float, platform_fee: float, commission_percent: float = 5.0) -> None:
+    """Records platform commission into the revenue ledger."""
+    create_tables()
+    conn = get_connection()
+    try:
+        with conn.cursor() as cursor:
+            cursor.execute(
+                """
+                INSERT INTO platform_revenue (source_type, source_id, user_id, gross_amount, platform_fee, commission_percent)
+                VALUES (%s, %s, %s, %s, %s, %s);
+                """,
+                (source_type, source_id, user_id, float(gross_amount), float(platform_fee), float(commission_percent))
+            )
+        conn.commit()
+    except Exception as e:
+        conn.rollback()
+        print(f"[REVENUE NOTICE] Error recording platform revenue: {e}")
+    finally:
+        conn.close()
+
+
+def get_platform_revenue_summary() -> dict:
+    """Aggregates platform commission statistics and returns recent revenue records."""
+    create_tables()
+    conn = get_connection()
+    try:
+        with conn.cursor(cursor_factory=RealDictCursor) as cursor:
+            cursor.execute("""
+                SELECT 
+                    COUNT(*) AS total_transactions,
+                    COALESCE(SUM(gross_amount), 0.0) AS total_gross_volume,
+                    COALESCE(SUM(platform_fee), 0.0) AS total_platform_commission,
+                    COALESCE(SUM(gross_amount - platform_fee), 0.0) AS total_rider_payouts
+                FROM platform_revenue;
+            """)
+            summary = cursor.fetchone() or {}
+            
+            cursor.execute("""
+                SELECT * FROM platform_revenue ORDER BY created_at DESC LIMIT 25;
+            """)
+            recent = []
+            for r in cursor.fetchall():
+                d = dict(r)
+                if hasattr(d.get("created_at"), "isoformat"):
+                    d["created_at"] = d["created_at"].isoformat()
+                recent.append(d)
+        return {
+            "commission_rate_percent": 5.0,
+            "total_transactions": summary.get("total_transactions", 0),
+            "total_gross_volume": round(float(summary.get("total_gross_volume") or 0.0), 2),
+            "total_platform_commission": round(float(summary.get("total_platform_commission") or 0.0), 2),
+            "total_rider_payouts": round(float(summary.get("total_rider_payouts") or 0.0), 2),
+            "recent_transactions": recent
+        }
+    finally:
+        conn.close()
+

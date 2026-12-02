@@ -96,6 +96,7 @@ BOOKING_MIGRATIONS = [
     "ALTER TABLE rides ADD COLUMN IF NOT EXISTS booked_seats INTEGER DEFAULT 0;",
     "UPDATE rides SET booked_seats = COALESCE((SELECT SUM(seats) FROM bookings WHERE ride_id = rides.id AND status NOT IN ('cancelled', 'rejected')), 0);",
     "UPDATE rides SET seats_available = GREATEST(0, seats_total - booked_seats);",
+    "UPDATE bookings SET status = 'cancelled', updated_at = NOW() FROM rides WHERE bookings.ride_id = rides.id AND bookings.status = 'pending' AND rides.status IN ('cancelled', 'completed');",
 ]
 
 
@@ -201,7 +202,10 @@ def _rows_with_rider(where: str, params: tuple, limit: Optional[int] = None) -> 
                    u.rating AS rider_rating,
                    u.face_verified AS rider_verified,
                    u.phone AS rider_phone,
-                   u.gender AS rider_gender
+                   u.gender AS rider_gender,
+                   COALESCE(u.role, 'rider') AS rider_role,
+                   COALESCE(u.is_available, TRUE) AS rider_is_available,
+                   COALESCE(u.account_status, 'active') AS rider_account_status
             FROM rides r
             JOIN users u ON u.id = r.rider_id
             {where}
@@ -217,7 +221,7 @@ def _rows_with_rider(where: str, params: tuple, limit: Optional[int] = None) -> 
 
 def get_live_rides(limit: int = 200) -> list[dict]:
     return _rows_with_rider(
-        "WHERE r.status IN ('available', 'started')",
+        "WHERE r.status IN ('available', 'started') AND COALESCE(u.is_available, TRUE) = TRUE",
         (),
         limit,
     )
@@ -281,6 +285,33 @@ def update_ride_status(ride_id: int, status: str) -> Optional[dict]:
                 (status, ride_id),
             )
             row = cursor.fetchone()
+            if row:
+                if status == "cancelled":
+                    cursor.execute(
+                        """
+                        UPDATE bookings
+                        SET status = 'cancelled', updated_at = NOW()
+                        WHERE ride_id = %s AND status IN ('pending', 'accepted');
+                        """,
+                        (ride_id,),
+                    )
+                elif status == "completed":
+                    cursor.execute(
+                        """
+                        UPDATE bookings
+                        SET status = 'completed', ended_at = COALESCE(ended_at, NOW()), updated_at = NOW()
+                        WHERE ride_id = %s AND status = 'ongoing';
+                        """,
+                        (ride_id,),
+                    )
+                    cursor.execute(
+                        """
+                        UPDATE bookings
+                        SET status = 'cancelled', updated_at = NOW()
+                        WHERE ride_id = %s AND status = 'pending';
+                        """,
+                        (ride_id,),
+                    )
         conn.commit()
     finally:
         conn.close()
@@ -309,9 +340,29 @@ def create_booking(data: dict) -> Optional[dict]:
             current_booked = int(ride.get("booked_seats") or 0)
             avail = max(0, total_seats - current_booked)
 
+            # Prevent duplicate active bookings by the same passenger on the same ride
+            cursor.execute(
+                """
+                SELECT id, status FROM bookings
+                WHERE ride_id = %s AND passenger_id = %s
+                  AND status IN ('pending', 'accepted', 'ongoing')
+                LIMIT 1;
+                """,
+                (data["ride_id"], data["passenger_id"]),
+            )
+            existing = cursor.fetchone()
+            if existing:
+                conn.rollback()
+                raise ValueError(f"You already have an active booking (#{existing['id']}) for this ride.")
+
             if avail < requested_seats:
                 conn.rollback()
                 return None
+
+            # Calculate 5% Platform Infrastructure & Safety Fee
+            total_fare = round(float(data.get("fare", 0.0) or 0.0), 2)
+            platform_fee = round(total_fare * 0.05, 2)
+            rider_payout = round(total_fare - platform_fee, 2)
 
             # The passenger reads this code out at pickup; the rider types it in
             # to start the trip, which proves both parties actually met.
@@ -321,9 +372,9 @@ def create_booking(data: dict) -> Optional[dict]:
                 INSERT INTO bookings (
                     ride_id, passenger_id, pickup, dropoff,
                     pickup_lat, pickup_lng, drop_lat, drop_lng,
-                    seats, fare, overlap_score, detour_m, status, otp
+                    seats, fare, platform_fee, rider_payout, overlap_score, detour_m, status, otp
                 )
-                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, 'pending', %s)
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, 'pending', %s)
                 RETURNING *;
                 """,
                 (
@@ -336,7 +387,9 @@ def create_booking(data: dict) -> Optional[dict]:
                     data["drop_lat"],
                     data["drop_lng"],
                     requested_seats,
-                    data.get("fare", 0.0),
+                    total_fare,
+                    platform_fee,
+                    rider_payout,
                     data.get("overlap_score", 0.0),
                     data.get("detour_m", 0.0),
                     otp,
@@ -351,13 +404,38 @@ def create_booking(data: dict) -> Optional[dict]:
                 "UPDATE rides SET booked_seats = %s, seats_available = %s, updated_at = NOW() WHERE id = %s;",
                 (new_booked, new_avail, data["ride_id"]),
             )
+            cursor.execute(
+                "UPDATE users SET total_bookings = total_bookings + 1 WHERE id = %s;",
+                (data["passenger_id"],),
+            )
         conn.commit()
-        return dict(booking)
+        created = dict(booking)
     except Exception:
         conn.rollback()
         raise
     finally:
         conn.close()
+
+    # Notify rider of new incoming booking request
+    try:
+        full_booking = get_booking(created["id"])
+        if full_booking and full_booking.get("rider_id"):
+            from notifications import create_notification
+            pax_name = full_booking.get("passenger_name", "A passenger")
+            pickup = full_booking.get("pickup", "pickup")
+            dropoff = full_booking.get("dropoff", "destination")
+            create_notification(
+                user_id=full_booking["rider_id"],
+                event_type="booking_created",
+                title="New Seat Request!",
+                message=f"{pax_name} requested {requested_seats} seat(s) from {pickup} to {dropoff}.",
+                booking_id=created["id"],
+                ride_id=created["ride_id"],
+            )
+    except Exception as e:
+        print(f"[BOOKING NOTICE] Non-blocking notification error: {e}")
+
+    return created
 
 
 BOOKING_JOIN = """
@@ -365,6 +443,10 @@ BOOKING_JOIN = """
            r.rider_id AS rider_id,
            r.origin AS ride_origin,
            r.destination AS ride_destination,
+           r.origin_lat AS ride_origin_lat,
+           r.origin_lng AS ride_origin_lng,
+           r.dest_lat AS ride_dest_lat,
+           r.dest_lng AS ride_dest_lng,
            r.departure_time AS ride_departure_time,
            r.vehicle_type,
            r.vehicle_number,
@@ -472,45 +554,76 @@ def complete_booking(booking_id: int) -> tuple[Optional[dict], str]:
         conn.commit()
     finally:
         conn.close()
-    return get_booking(booking_id), ""
+    updated = get_booking(booking_id)
+    if updated and updated.get("passenger_id"):
+        try:
+            from notifications import create_notification
+            create_notification(
+                user_id=updated["passenger_id"],
+                event_type="ride_completed",
+                title="Dropped Off — Payment Due",
+                message=f"You arrived at {updated.get('dropoff', 'your destination')}. Please pay ₹{float(updated.get('fare') or 0):.0f} to complete your trip.",
+                booking_id=booking_id,
+                ride_id=updated.get("ride_id"),
+            )
+        except Exception as e:
+            print(f"[BOOKING NOTICE] Non-blocking notification error: {e}")
+    return updated, ""
 
 
-def pay_booking(booking_id: int) -> tuple[Optional[dict], str]:
-    """Passenger settles the cost share; the money moves to the rider."""
+def pay_booking(booking_id: int, payment_method: str = "wallet") -> tuple[Optional[dict], str]:
+    """Passenger settles the cost share via wallet, or rider confirms direct cash/UPI payment."""
     booking = get_booking(booking_id)
     if not booking:
         return None, "Booking not found."
     if booking["status"] != "completed":
-        return None, "Payment opens once the trip is completed."
+        return None, "Payment opens once the trip is completed (dropped off)."
 
     amount = float(booking["fare"] or 0)
+    platform_fee = float(booking.get("platform_fee") or round(amount * 0.05, 2))
+    rider_payout = round(amount - platform_fee, 2)
+    method = (payment_method or "wallet").lower()
+
     conn = get_connection()
     try:
         with conn.cursor(cursor_factory=RealDictCursor) as cursor:
-            cursor.execute(
-                "SELECT wallet_balance FROM users WHERE id = %s FOR UPDATE;",
-                (booking["passenger_id"],),
-            )
-            wallet = cursor.fetchone()
-            if not wallet or float(wallet["wallet_balance"] or 0) < amount:
-                conn.rollback()
-                return None, "Not enough balance in your wallet. Add money and try again."
+            if method == "cash":
+                # Rider confirmed cash/UPI received directly
+                cursor.execute(
+                    """
+                    UPDATE users SET completed_deliveries = completed_deliveries + 1
+                    WHERE id = (SELECT rider_id FROM rides WHERE id = %s);
+                    """,
+                    (booking["ride_id"],),
+                )
+            else:
+                cursor.execute(
+                    "SELECT wallet_balance FROM users WHERE id = %s FOR UPDATE;",
+                    (booking["passenger_id"],),
+                )
+                wallet = cursor.fetchone()
+                if not wallet or float(wallet["wallet_balance"] or 0) < amount:
+                    conn.rollback()
+                    return None, "Not enough balance in your wallet. Add money and try again."
 
+                # 1. Deduct full fare from passenger's wallet
+                cursor.execute(
+                    "UPDATE users SET wallet_balance = wallet_balance - %s WHERE id = %s;",
+                    (amount, booking["passenger_id"]),
+                )
+                # 2. Credit rider_payout (95%) to rider's wallet
+                cursor.execute(
+                    """
+                    UPDATE users SET wallet_balance = wallet_balance + %s,
+                                     completed_deliveries = completed_deliveries + 1
+                    WHERE id = (SELECT rider_id FROM rides WHERE id = %s);
+                    """,
+                    (rider_payout, booking["ride_id"]),
+                )
+            # 3. Mark booking paid and record fee
             cursor.execute(
-                "UPDATE users SET wallet_balance = wallet_balance - %s WHERE id = %s;",
-                (amount, booking["passenger_id"]),
-            )
-            cursor.execute(
-                """
-                UPDATE users SET wallet_balance = wallet_balance + %s,
-                                 completed_deliveries = completed_deliveries + 1
-                WHERE id = (SELECT rider_id FROM rides WHERE id = %s);
-                """,
-                (amount, booking["ride_id"]),
-            )
-            cursor.execute(
-                "UPDATE bookings SET status = 'paid', paid_at = NOW(), updated_at = NOW() WHERE id = %s;",
-                (booking_id,),
+                "UPDATE bookings SET status = 'paid', paid_at = NOW(), platform_fee = %s, rider_payout = %s, updated_at = NOW() WHERE id = %s;",
+                (platform_fee, rider_payout, booking_id),
             )
         conn.commit()
     except Exception:
@@ -518,7 +631,36 @@ def pay_booking(booking_id: int) -> tuple[Optional[dict], str]:
         raise
     finally:
         conn.close()
-    return get_booking(booking_id), ""
+
+    # 4. Record platform revenue (5% technology & safety fee)
+    try:
+        from models import record_platform_revenue
+        record_platform_revenue(
+            source_type="ride",
+            source_id=booking_id,
+            user_id=booking["passenger_id"],
+            gross_amount=amount,
+            platform_fee=platform_fee,
+            commission_percent=5.0
+        )
+    except Exception as e:
+        print(f"[REVENUE NOTICE] Non-blocking revenue log error: {e}")
+
+    updated = get_booking(booking_id)
+    if updated and updated.get("rider_id"):
+        try:
+            from notifications import create_notification
+            create_notification(
+                user_id=updated["rider_id"],
+                event_type="payment_received",
+                title="Payment Received!",
+                message=f"{updated.get('passenger_name', 'Passenger')} paid ₹{rider_payout:.0f} (net payout) for booking #{booking_id}.",
+                booking_id=booking_id,
+                ride_id=updated.get("ride_id"),
+            )
+        except Exception as e:
+            print(f"[BOOKING NOTICE] Non-blocking notification error: {e}")
+    return updated, ""
 
 
 def rate_booking(booking_id: int, rater: str, rating: float, review: Optional[str]) -> tuple[Optional[dict], str]:
@@ -626,13 +768,42 @@ def get_user_reviews(user_id: int, limit: int = 20) -> list[dict]:
     return [dict(row) for row in rows]
 
 
-def update_booking_status(booking_id: int, status: str) -> Optional[dict]:
+VALID_BOOKING_TRANSITIONS = {
+    "pending": {"accepted", "rejected", "cancelled"},
+    "accepted": {"ongoing", "cancelled"},
+    "ongoing": {"completed"},
+    "completed": {"paid"},
+    "paid": {"closed"},
+    "rejected": set(),
+    "cancelled": set(),
+    "closed": set(),
+}
+
+
+def update_booking_status(booking_id: int, status: str, cancelled_by: str = "passenger", reason: str = "Cancelled by user") -> Optional[dict]:
     """Cancelling or rejecting a booking returns seats to the ride and refunds escrow."""
+    if status == "cancelled":
+        from cancellation import execute_cancellation
+        b = get_booking(booking_id)
+        if not b:
+            return None
+        if b["status"] not in ("pending", "accepted"):
+            raise ValueError(f"Booking #{booking_id} is '{b['status']}' and cannot be cancelled.")
+        pax_id = b.get("passenger_id") or 1
+        execute_cancellation(booking_id, pax_id, reason=reason, cancelled_by=cancelled_by)
+        return get_booking(booking_id)
+
     conn = get_connection()
     try:
         with conn.cursor(cursor_factory=RealDictCursor) as cursor:
             cursor.execute(
-                "SELECT ride_id, passenger_id, seats, fare, status FROM bookings WHERE id = %s FOR UPDATE;",
+                """
+                SELECT b.ride_id, b.passenger_id, b.seats, b.fare, b.status, r.status AS ride_status
+                FROM bookings b
+                JOIN rides r ON r.id = b.ride_id
+                WHERE b.id = %s
+                FOR UPDATE OF b;
+                """,
                 (booking_id,),
             )
             booking = cursor.fetchone()
@@ -640,8 +811,20 @@ def update_booking_status(booking_id: int, status: str) -> Optional[dict]:
                 conn.rollback()
                 return None
 
+            current_status = booking["status"]
+            allowed_next = VALID_BOOKING_TRANSITIONS.get(current_status, set())
+            if status not in allowed_next:
+                conn.rollback()
+                raise ValueError(
+                    f"Invalid status transition: booking #{booking_id} is already '{current_status}' and cannot move to '{status}'."
+                )
+
+            if status == "accepted" and booking.get("ride_status") not in ("available", "started"):
+                conn.rollback()
+                raise ValueError("This ride is no longer active and cannot accept bookings.")
+
             releasing = status in ("cancelled", "rejected")
-            already_released = booking["status"] in ("cancelled", "rejected")
+            already_released = current_status in ("cancelled", "rejected")
 
             cursor.execute(
                 "UPDATE bookings SET status = %s, updated_at = NOW() WHERE id = %s;",
