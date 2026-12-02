@@ -1,0 +1,69 @@
+# Walkthrough: Parcel Sharing & Crowd-Sourced Delivery System
+
+We have implemented a complete **Parcel Sharing & Delivery System** for **AI Ride**, enabling users to post small package delivery requests (≤5.0 kg) that get matched with travelers already heading the same direction.
+
+---
+
+## 🚀 Accomplishments & Features Built
+
+### 1. Backend Architecture
+
+- **Database Model & Compliance ([parcels.py](file:///c:/Users/Prema/OneDrive/Desktop/AI-RIDE/AI-RIDE/backend/parcels.py) & [compliance.py](file:///c:/Users/Prema/OneDrive/Desktop/AI-RIDE/AI-RIDE/backend/compliance.py))**:
+  - PostgreSQL `parcels` table storing sender ID, rider ID, ride ID, category, weight (≤5.0 kg), pickup & dropoff coordinates, receiver details, notes, fare, status, and dual OTPs (`pickup_otp` and `delivery_otp`).
+  - Enforces package weight cap (≤ 5.0 kg) and allowed categories (documents, clothes, electronics, gifts, food, medicine, books).
+  - Holds fare in sender's escrow balance upon publishing and refunds escrow on cancellation.
+
+- **Dual OTP Security Handoff**:
+  - **Sender Pickup OTP**: 4-digit verification code generated for the sender to give to the rider at handoff.
+  - **Receiver Delivery OTP**: 4-digit verification code generated for the receiver to give to the rider at dropoff. Verifying Delivery OTP completes the delivery, releases escrow funds to the rider's wallet, increments rider's completed delivery count, and updates trust score.
+
+- **Parcel REST APIs ([app.py](file:///c:/Users/Prema/OneDrive/Desktop/AI-RIDE/AI-RIDE/backend/app.py))**:
+  - `POST /parcels/create`: Posts parcel request and holds fare in escrow.
+  - `GET /parcels/sender/{sender_id}`: Retrieves parcels sent by user with Pickup OTP.
+  - `GET /parcels/rider/{rider_id}`: Retrieves parcel delivery jobs assigned to rider.
+  - `GET /parcels/nearby/{ride_id}`: Uses route overlap math to find parcel requests along a rider's published route.
+  - `POST /parcels/{id}/accept`: Assigns rider to parcel delivery job.
+  - `POST /parcels/{id}/verify-pickup`: Rider verifies Sender's Pickup OTP (status ➔ `picked_up`).
+  - `POST /parcels/{id}/verify-delivery`: Rider verifies Receiver's Delivery OTP (status ➔ `delivered` & releases escrow payout).
+  - `POST /parcels/{id}/cancel`: Sender cancels parcel request (refunds escrow fare).
+
+---
+
+### 2. Frontend Architecture
+
+- **Parcel Portal View (`#/parcel` in [parcel.js](file:///c:/Users/Prema/OneDrive/Desktop/AI-RIDE/AI-RIDE/frontend/js/views/parcel.js))**:
+  - **Tab 1: Send a Parcel**: Form with OpenStreetMap Nominatim address autocomplete, package category picker, interactive weight slider (0.5 – 5.0 kg), receiver name/phone, fare calculation, safety guidelines card, and escrow disclosure.
+  - **Tab 2: My Sent Parcels**: Sender's active/completed parcel list with highlighted **Pickup OTP** code badge, live delivery status, rider details, and cancellation button.
+  - **Tab 3: Deliver Parcels (Rider View)**:
+    - Lists parcel delivery jobs matching rider's route with route overlap %, detour distance, and fare earnings (₹).
+    - "Accept Delivery Job" button.
+    - **Interactive OTP Forms**: Forms for rider to type Sender's Pickup OTP at handoff and Receiver's Delivery OTP at dropoff for instant wallet payout.
+
+- **Navigation & Router Integration ([app.js](file:///c:/Users/Prema/OneDrive/Desktop/AI-RIDE/AI-RIDE/frontend/js/app.js) & [router.js](file:///c:/Users/Prema/OneDrive/Desktop/AI-RIDE/AI-RIDE/frontend/js/router.js))**:
+  - Added **Parcel** link (`#/parcel`) with package icon to top navigation header and mobile bottom tab bar.
+  - Registered route `#/parcel` to `parcelView`.
+
+- **API & Icons ([api.js](file:///c:/Users/Prema/OneDrive/Desktop/AI-RIDE/AI-RIDE/frontend/js/api.js) & [icons.js](file:///c:/Users/Prema/OneDrive/Desktop/AI-RIDE/AI-RIDE/frontend/js/icons.js))**:
+  - Added parcel client methods (`createParcel`, `senderParcels`, `riderParcels`, `nearbyParcels`, `acceptParcel`, `verifyParcelPickup`, `verifyParcelDelivery`, `cancelParcel`).
+  - Added SVG `package` icon path.
+
+---
+
+## 🧪 Verification Results
+
+All automated test suites executed cleanly:
+
+```bash
+python test_parcels.py
+# === Testing Parcel Sharing & Delivery System ===
+# [OK] Compliance Weight Cap Verified: Rejected >5kg parcel
+# [OK] Parcel Created & Escrow Held: 'Laptop Charger & Keys' (Rs.75.0)
+#   - Pickup OTP: 7726 | Delivery OTP: 4382
+# [OK] Rider Accepted Parcel Job #2
+# [OK] Pickup OTP Verified: Package marked picked_up
+# [OK] Delivery OTP Verified: Escrow fare Rs.75.0 released to rider's wallet!
+# ALL PARCEL SHARING FEATURE TESTS PASSED SUCCESSFULLY! [OK]
+
+python test_features.py
+# ALL FEATURE TESTS COMPLETED SUCCESSFULLY! [OK]
+```

@@ -1,0 +1,96 @@
+# Implementation Plan: Notification Center & Real-Time Alert System
+
+Build a production-quality Notification Center for **AI Ride** with real-time WebSocket delivery, JWT authentication, database persistence, event triggers, category grouping, and a responsive frontend drawer UI matching existing design tokens.
+
+## User Review Required
+
+> [!IMPORTANT]
+> - **JWT Authentication & Backwards Compatibility**: Endpoints will issue and accept JWT Bearer tokens (`Authorization: Bearer <token>`). Existing unauthenticated fallback requests passing `user_id` in request parameters will continue to work for existing dev flows.
+> - **WebSocket Real-Time Delivery**: Clients will connect to `ws://<host>/ws/notifications/<user_id>`. If WebSockets are blocked or disconnect, the client automatically falls back to HTTP polling every 15s.
+
+---
+
+## Proposed Changes
+
+### Backend Architecture
+
+#### [MODIFY] [backend/notifications.py](file:///c:/Users/Prema/OneDrive/Desktop/AI-RIDE/AI-RIDE/backend/notifications.py)
+- Update `notifications` table schema to store `category` (`ride`, `booking`, `payment`, `emergency`, `system`), `ride_id`, `booking_id`, `is_read`, `created_at`.
+- Expand CRUD functions:
+  - `create_notification`: Creates notification row and dispatches real-time payload via `WebSocketManager`.
+  - `get_user_notifications`: Supports filtering by `category`, limit, and returns unread count.
+  - `mark_notification_read`: Marks single notification as read.
+  - `mark_all_notifications_read`: Marks all unread notifications for a user as read.
+  - `delete_notification`: Deletes a specific notification by ID.
+  - `clear_user_notifications`: Clears all notifications for a user.
+
+#### [NEW] [backend/ws_manager.py](file:///c:/Users/Prema/OneDrive/Desktop/AI-RIDE/AI-RIDE/backend/ws_manager.py)
+- Create `ConnectionManager` class to manage active WebSocket connections per `user_id`.
+- Support connecting, disconnecting, and broadcasting JSON events to specific user connections.
+
+#### [NEW] [backend/auth_jwt.py](file:///c:/Users/Prema/OneDrive/Desktop/AI-RIDE/AI-RIDE/backend/auth_jwt.py)
+- Provide JWT token creation (`create_access_token`) and verification (`decode_access_token`) using standard HMAC-SHA256.
+- FastAPI dependency `get_current_user_optional` for non-breaking authenticated route protection.
+
+#### [MODIFY] [backend/app.py](file:///c:/Users/Prema/OneDrive/Desktop/AI-RIDE/AI-RIDE/backend/app.py)
+- Add WebSocket route `@app.websocket("/ws/notifications/{user_id}")`.
+- Return JWT tokens in `/auth/login` and `/users/register`.
+- Add/update notification endpoints:
+  - `GET /notifications/{user_id}`
+  - `POST /notifications/{id}/read`
+  - `POST /notifications/read-all/{user_id}`
+  - `DELETE /notifications/{id}`
+  - `POST /notifications/clear/{user_id}`
+- Hook notification dispatch calls into key state changes:
+  - Booking creation / acceptance / rejection / cancellation
+  - Trip start / completion
+  - Wallet deposit / escrow payment
+  - Emergency SOS alerts
+
+#### [MODIFY] [backend/rides.py](file:///c:/Users/Prema/OneDrive/Desktop/AI-RIDE/AI-RIDE/backend/rides.py) & [backend/sos.py](file:///c:/Users/Prema/OneDrive/Desktop/AI-RIDE/AI-RIDE/backend/sos.py)
+- Inject `create_notification` calls on booking creation, status updates, trip start/complete, and SOS alerts.
+
+---
+
+### Frontend Architecture
+
+#### [MODIFY] [frontend/js/api.js](file:///c:/Users/Prema/OneDrive/Desktop/AI-RIDE/AI-RIDE/frontend/js/api.js)
+- Include JWT bearer token in API request headers if present in `store`.
+- Add notification methods:
+  - `api.notifications(userId, category)`
+  - `api.markNotificationRead(id)`
+  - `api.markAllNotificationsRead(userId)`
+  - `api.deleteNotification(id)`
+  - `api.clearNotifications(userId)`
+- Add WebSocket connection builder `connectNotificationWS(userId, onMessage)`.
+
+#### [MODIFY] [frontend/js/store.js](file:///c:/Users/Prema/OneDrive/Desktop/AI-RIDE/AI-RIDE/frontend/js/store.js)
+- Add JWT token state management (`store.token`, `store.setToken`).
+- Manage unread notification count state and list of active notifications.
+
+#### [MODIFY] [frontend/js/icons.js](file:///c:/Users/Prema/OneDrive/Desktop/AI-RIDE/AI-RIDE/frontend/js/icons.js)
+- Ensure SVG icons exist for `bell`, `bell-off`, `check-check`, `trash`, `credit-card`, `alert-triangle`, `shield`, `briefcase`, `car`, `ticket`, `x`.
+
+#### [MODIFY] [frontend/js/ui.js](file:///c:/Users/Prema/OneDrive/Desktop/AI-RIDE/AI-RIDE/frontend/js/ui.js) & [frontend/js/app.js](file:///c:/Users/Prema/OneDrive/Desktop/AI-RIDE/AI-RIDE/frontend/js/app.js)
+- Render **Notification Bell** button with unread count badge in `site-header`.
+- Build **Notification Center Drawer UI**:
+  - Slide-in side drawer panel with glassmorphism dark/light design.
+  - Tab pills for filtering: **All**, **Ride Updates**, **Booking Updates**, **Payment Updates**, **Emergency Alerts**, **System**.
+  - Action buttons: "Mark all as read" and "Clear all".
+  - Interactive notification list with category badges, relative timestamp ("2m ago"), unread indicator dot, click-to-view action, and delete button.
+  - Real-time WebSocket event listener with fallback HTTP auto-refresh timer (every 15s).
+
+#### [MODIFY] [frontend/css/app.css](file:///c:/Users/Prema/OneDrive/Desktop/AI-RIDE/AI-RIDE/frontend/css/app.css)
+- Add styles for notification drawer panel, tab bar, badge counters, glass backdrop, animated badge pulses, and notification item layout.
+
+---
+
+## Verification Plan
+
+### Automated & Unit Verification
+- Run feature test scripts (`python test_notifications.py` or new test suites) to verify database schema creation, insertion, category retrieval, mark read/read-all, and delete operations.
+
+### Manual & Interactive Verification
+- Start local backend and frontend servers.
+- Perform ride booking, payment, and SOS actions to verify notifications are created in PostgreSQL and pushed via WebSocket to the Notification Bell.
+- Open Notification Center drawer, switch category tabs, test "Mark as read", "Mark all as read", and "Delete notification".

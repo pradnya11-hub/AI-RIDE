@@ -1,0 +1,83 @@
+# Implementation Plan: Parcel Sharing System
+
+Implement a complete **Parcel Sharing System** for **AI Ride** enabling users to send small packages (≤5.0 kg) with travelers already heading the same direction. Includes sender portal, route overlap matching for parcels, dual OTP verification (Sender Pickup OTP & Receiver Delivery OTP), automated escrow hold/release, and real-time status notifications.
+
+## User Review Required
+
+> [!IMPORTANT]
+> - **Package Limits**: Packages are restricted to ≤ 5.0 kg and allowed categories (documents, clothes, electronics, gifts, food, medicine, personal care, books) enforced via `backend/compliance.py`.
+> - **Dual OTP Safety Handoff**:
+>   - **Pickup OTP**: 4-digit code generated for the **Sender** to give to the rider at pickup.
+>   - **Delivery OTP**: 4-digit code generated for the **Receiver** to give to the rider at dropoff.
+> - **Escrow Protection**: Fare is held in escrow when parcel request is published and released to rider's wallet only upon successful Delivery OTP verification.
+
+---
+
+## Proposed Changes
+
+### Backend Architecture
+
+#### [NEW] [backend/parcels.py](file:///c:/Users/Prema/OneDrive/Desktop/AI-RIDE/AI-RIDE/backend/parcels.py)
+- Create `parcels` table with schema: `id`, `sender_id`, `rider_id`, `ride_id`, `title`, `category`, `weight_kg`, `pickup`, `dropoff`, `pickup_lat`, `pickup_lng`, `drop_lat`, `drop_lng`, `receiver_name`, `receiver_phone`, `photo_url`, `notes`, `fare`, `status`, `pickup_otp`, `delivery_otp`, `created_at`, `updated_at`.
+- Functions:
+  - `create_parcel(data)`: Validates weight/category via `compliance.py`, holds fare in escrow, generates `pickup_otp` and `delivery_otp`.
+  - `get_parcels_by_sender(sender_id)`: Fetches parcel requests posted by user.
+  - `get_nearby_parcels_for_ride(ride_id)`: Uses route overlap math to find pending parcel requests matching a rider's route.
+  - `accept_parcel(parcel_id, rider_id, ride_id)`: Assigns rider to parcel delivery.
+  - `verify_parcel_pickup(parcel_id, otp)`: Verifies Sender's pickup OTP, transitions status to `picked_up`, and notifies sender & receiver.
+  - `verify_parcel_delivery(parcel_id, otp)`: Verifies Receiver's delivery OTP, transitions status to `delivered`, transfers escrow fare to rider's wallet, increments rider's completed delivery count, and recalculates trust score.
+  - `cancel_parcel(parcel_id, user_id)`: Cancels parcel and refunds escrow to sender.
+
+#### [MODIFY] [backend/schemas.py](file:///c:/Users/Prema/OneDrive/Desktop/AI-RIDE/AI-RIDE/backend/schemas.py)
+- Add Pydantic schemas: `ParcelCreate`, `ParcelStatusUpdate`, `ParcelOTPVerify`, `ParcelAcceptRequest`.
+
+#### [MODIFY] [backend/app.py](file:///c:/Users/Prema/OneDrive/Desktop/AI-RIDE/AI-RIDE/backend/app.py)
+- Register FastAPI routes for parcels:
+  - `POST /parcels/create`
+  - `GET /parcels/sender/{sender_id}`
+  - `GET /parcels/nearby/{ride_id}`
+  - `POST /parcels/{id}/accept`
+  - `POST /parcels/{id}/verify-pickup`
+  - `POST /parcels/{id}/verify-delivery`
+  - `POST /parcels/{id}/cancel`
+
+---
+
+### Frontend Architecture
+
+#### [MODIFY] [frontend/js/api.js](file:///c:/Users/Prema/OneDrive/Desktop/AI-RIDE/AI-RIDE/frontend/js/api.js)
+- Add parcel API client methods: `createParcel`, `senderParcels`, `nearbyParcels`, `acceptParcel`, `verifyParcelPickup`, `verifyParcelDelivery`, `cancelParcel`.
+
+#### [NEW] [frontend/js/views/parcel.js](file:///c:/Users/Prema/OneDrive/Desktop/AI-RIDE/AI-RIDE/frontend/js/views/parcel.js)
+- Build 3-tab **Parcel Sharing View**:
+  1. **Send a Parcel**: Pickup & drop location autocomplete, package category selector, weight slider (0.5 – 5.0 kg), receiver name/phone, photo URL / notes, calculated fare, and "Publish Parcel Request" button.
+  2. **My Sent Parcels**: Cards showing sender's active/past parcels, **Pickup OTP** badge to hand to rider, live tracking status, and cancel option.
+  3. **Rider Parcel Jobs**: Shows parcel requests along rider's route with shared overlap %, detour distance, fare payout, "Accept Delivery" action, and **OTP Verification Forms** for pickup and dropoff handoffs.
+
+#### [MODIFY] [frontend/js/app.js](file:///c:/Users/Prema/OneDrive/Desktop/AI-RIDE/AI-RIDE/frontend/js/app.js) & [frontend/js/router.js](file:///c:/Users/Prema/OneDrive/Desktop/AI-RIDE/AI-RIDE/frontend/js/router.js)
+- Add **Parcel** (`#/parcel`) link to header navigation bar and bottom tab bar.
+- Define route `#/parcel` pointing to `parcelView`.
+
+#### [MODIFY] [frontend/js/icons.js](file:///c:/Users/Prema/OneDrive/Desktop/AI-RIDE/AI-RIDE/frontend/js/icons.js) & [frontend/css/app.css](file:///c:/Users/Prema/OneDrive/Desktop/AI-RIDE/AI-RIDE/frontend/css/app.css)
+- Add `package` / `box` icon SVG path.
+- Add CSS styles for parcel cards, OTP badge pill, weight slider, category icons, and parcel delivery job cards.
+
+---
+
+## Verification Plan
+
+### Automated Tests
+- Create `test_parcels.py` to test:
+  - Parcel creation with escrow hold.
+  - Weight enforcement (>5 kg rejected, ≤5 kg accepted).
+  - Route overlap search for matching parcels.
+  - Pickup OTP verification (`verify_parcel_pickup`).
+  - Delivery OTP verification (`verify_parcel_delivery`) with wallet credit to rider.
+  - Parcel cancellation with escrow refund.
+
+### Manual Verification
+- Start backend and frontend servers.
+- Sign in as Sender A and post a parcel request from Majestic to Koramangala (1.5 kg, Documents, ₹80 fare).
+- Sign in as Rider B and publish a ride from Majestic to Electronic City.
+- View Parcel Jobs as Rider B, accept the parcel, enter Pickup OTP from Sender A.
+- Enter Delivery OTP from Receiver to complete delivery and verify instant payout in Rider B's wallet.
