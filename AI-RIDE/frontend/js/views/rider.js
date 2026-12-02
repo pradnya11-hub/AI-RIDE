@@ -35,6 +35,20 @@ export default function riderView(container) {
         <button class="btn btn-ghost" data-refresh>${icon('refresh', 16)} Refresh</button>
       </div>
 
+      <!-- Driver Online/Offline Availability Toggle -->
+      <div class="card" style="margin-bottom:var(--space-4);background:var(--color-surface);border:1px solid var(--color-border);padding:var(--space-3) var(--space-4);display:flex;align-items:center;justify-content:space-between;border-radius:var(--radius-lg);box-shadow:var(--shadow-sm)">
+        <div class="row-tight" style="gap:var(--space-3)">
+          <span class="status-indicator" data-driver-status-dot style="width:14px;height:14px;border-radius:50%;background:#10b981;box-shadow:0 0 10px #10b981;display:inline-block"></span>
+          <div>
+            <div style="font-weight:600;font-size:var(--text-base)" data-driver-status-text>Status: Online & Ready for Passengers</div>
+            <div class="xsmall muted" data-driver-status-desc>You are visible to passengers searching along your route corridor.</div>
+          </div>
+        </div>
+        <button type="button" class="btn btn-sm btn-outline" data-toggle-availability style="cursor:pointer;font-weight:600;min-width:130px">
+          🔴 Go Offline
+        </button>
+      </div>
+
       <div class="split">
         <section class="card" data-form-card>
           <div class="card-title">
@@ -217,6 +231,66 @@ export default function riderView(container) {
     .then(([lat, lng]) => map.setView([lat, lng], 13))
     .catch(() => { /* location denied — default view is fine */ });
 
+  /* ── Driver Availability Switch ────────────────────────────────────────── */
+  let isDriverOnline = true;
+  const statusDot = container.querySelector('[data-driver-status-dot]');
+  const statusText = container.querySelector('[data-driver-status-text]');
+  const statusDesc = container.querySelector('[data-driver-status-desc]');
+  const toggleBtn = container.querySelector('[data-toggle-availability]');
+
+  function updateAvailabilityUI(online) {
+    isDriverOnline = online;
+    if (statusDot) {
+      statusDot.style.background = online ? '#10b981' : '#ef4444';
+      statusDot.style.boxShadow = online ? '0 0 10px #10b981' : 'none';
+    }
+    if (statusText) {
+      statusText.textContent = online ? 'Status: Online & Ready for Passengers' : 'Status: Offline (Hidden from Passengers)';
+    }
+    if (statusDesc) {
+      statusDesc.textContent = online
+        ? 'You are visible to passengers searching along your route corridor.'
+        : 'You are currently offline. Go online so passengers can discover and book your rides.';
+    }
+    if (toggleBtn) {
+      toggleBtn.className = online ? 'btn btn-sm btn-outline' : 'btn btn-sm btn-primary';
+      toggleBtn.innerHTML = online ? '🔴 Go Offline' : '🟢 Go Online';
+    }
+  }
+
+  if (user?.id) {
+    api.getDriverAvailability(user.id)
+      .then((res) => {
+        updateAvailabilityUI(Boolean(res.is_available));
+      })
+      .catch(() => updateAvailabilityUI(true));
+
+    toggleBtn?.addEventListener('click', async () => {
+      const targetState = !isDriverOnline;
+      setBusy(toggleBtn, true, 'Updating…');
+      try {
+        let lat = null, lng = null;
+        try {
+          const coords = await locateUser();
+          lat = coords[0];
+          lng = coords[1];
+        } catch { /* GPS fallback */ }
+
+        await api.setDriverAvailability(user.id, targetState, {
+          current_lat: lat,
+          current_lng: lng
+        });
+        updateAvailabilityUI(targetState);
+        toast(targetState ? 'You are now Online! Passengers can discover your rides.' : 'You are now Offline. Rides paused.', 'success');
+        refresh();
+      } catch (err) {
+        toast(err.message || 'Failed to update availability status', 'error');
+      } finally {
+        setBusy(toggleBtn, false);
+      }
+    });
+  }
+
   /* ── Vehicle selector ──────────────────────────────────────────────────── */
 
   const seatsInput = container.querySelector('#seats');
@@ -340,7 +414,7 @@ export default function riderView(container) {
 
   function requestCard(booking) {
     const nudge = {
-      pending: 'Tap to accept or decline',
+      pending: 'Accept or decline below, or tap card to open Live Trip',
       accepted: 'Tap to enter their start code',
       ongoing: 'Trip running — tap to end it',
       completed: 'Waiting for payment',
@@ -348,7 +422,7 @@ export default function riderView(container) {
     }[booking.status];
 
     return `
-      <button class="trip-card" data-trip="${booking.id}">
+      <article class="trip-card" data-trip="${booking.id}" style="cursor:pointer;text-align:left">
         <div class="trip-card-top">
           <span class="avatar">${escapeHtml(initials(booking.passenger_name))}</span>
           <div style="flex:1;min-width:0">
@@ -371,8 +445,35 @@ export default function riderView(container) {
           <span>${icon('wallet', 13)} ₹${Number(booking.fare).toFixed(0)}</span>
           <span>${icon('navigation', 13)} ${km(booking.detour_m || 0)} detour</span>
         </div>
-        ${nudge ? `<span class="trip-nudge">${icon('arrowRight', 14)} ${nudge}</span>` : ''}
-      </button>
+        ${booking.status === 'pending' ? `
+          <div class="row-tight" style="margin-top:var(--space-3);gap:var(--space-2)">
+            <button type="button" class="btn btn-sm btn-primary" data-accept-booking="${booking.id}" style="flex:1">
+              ${icon('check', 14)} Accept
+            </button>
+            <button type="button" class="btn btn-sm btn-danger" data-reject-booking="${booking.id}" style="flex:1">
+              ${icon('x', 14)} Reject
+            </button>
+          </div>
+        ` : booking.status === 'accepted' ? `
+          <div class="row-tight" style="margin-top:var(--space-3);gap:var(--space-2)">
+            <button type="button" class="btn btn-sm btn-primary" data-open-trip="${booking.id}" style="flex:1">
+              ${icon('navigation', 14)} Enter Start Code (On Trip)
+            </button>
+          </div>
+        ` : booking.status === 'ongoing' ? `
+          <div class="row-tight" style="margin-top:var(--space-3);gap:var(--space-2)">
+            <button type="button" class="btn btn-sm btn-primary" data-complete-booking="${booking.id}" style="flex:1">
+              ${icon('check', 14)} Confirm Drop-Off (Dropped)
+            </button>
+          </div>
+        ` : booking.status === 'completed' ? `
+          <div class="row-tight" style="margin-top:var(--space-3);gap:var(--space-2)">
+            <button type="button" class="btn btn-sm btn-primary" data-cash-pay-booking="${booking.id}" style="flex:1">
+              ${icon('wallet', 14)} Confirm Cash/UPI Paid
+            </button>
+          </div>
+        ` : (nudge ? `<span class="trip-nudge">${icon('arrowRight', 14)} ${nudge}</span>` : '')}
+      </article>
     `;
   }
 
@@ -389,9 +490,11 @@ export default function riderView(container) {
         ? activeRides.map(rideCard).join('')
         : '<p class="small muted" style="margin:0">No active rides. Publish one on the left.</p>';
 
-      const openRequests = requests.bookings.filter(
-        (booking) => !['cancelled', 'rejected', 'closed'].includes(booking.status)
-      );
+      const openRequests = requests.bookings.filter((booking) => {
+        if (['cancelled', 'rejected', 'closed'].includes(booking.status)) return false;
+        if (booking.status === 'pending' && ['completed', 'cancelled'].includes(booking.ride_status)) return false;
+        return true;
+      });
       requestsNode.innerHTML = openRequests.length
         ? `<div class="trip-card-list">${openRequests.map(requestCard).join('')}</div>`
         : '<p class="small muted" style="margin:0">No seat requests yet.</p>';
@@ -435,8 +538,82 @@ export default function riderView(container) {
       });
     });
 
-    container.querySelectorAll('[data-trip]').forEach((button) => {
-      button.addEventListener('click', () => navigate(`/trip?id=${button.dataset.trip}`));
+    container.querySelectorAll('[data-accept-booking]').forEach((button) => {
+      button.addEventListener('click', async (event) => {
+        event.stopPropagation();
+        const id = Number(button.dataset.acceptBooking);
+        setBusy(button, true, 'Accepting…');
+        try {
+          await api.updateBookingStatus(id, 'accepted');
+          toast('Booking accepted! Open the trip to enter the start code.', 'success');
+          refresh();
+        } catch (error) {
+          toast(error.message || 'Could not accept booking', 'error');
+          setBusy(button, false);
+        }
+      });
+    });
+
+    container.querySelectorAll('[data-reject-booking]').forEach((button) => {
+      button.addEventListener('click', async (event) => {
+        event.stopPropagation();
+        const id = Number(button.dataset.rejectBooking);
+        setBusy(button, true, 'Declining…');
+        try {
+          await api.updateBookingStatus(id, 'rejected');
+          toast('Booking declined and seat released.', 'info');
+          refresh();
+        } catch (error) {
+          toast(error.message || 'Could not reject booking', 'error');
+          setBusy(button, false);
+        }
+      });
+    });
+
+    container.querySelectorAll('[data-complete-booking]').forEach((button) => {
+      button.addEventListener('click', async (event) => {
+        event.stopPropagation();
+        const id = Number(button.dataset.completeBooking);
+        setBusy(button, true, 'Confirming…');
+        try {
+          await api.completeBooking(id);
+          toast('Passenger marked Dropped Off! Waiting for payment.', 'success');
+          refresh();
+        } catch (error) {
+          toast(error.message || 'Could not confirm drop-off', 'error');
+          setBusy(button, false);
+        }
+      });
+    });
+
+    container.querySelectorAll('[data-cash-pay-booking]').forEach((button) => {
+      button.addEventListener('click', async (event) => {
+        event.stopPropagation();
+        const id = Number(button.dataset.cashPayBooking);
+        setBusy(button, true, 'Confirming…');
+        try {
+          await api.payBooking(id, 'cash');
+          toast('Payment confirmed — trip marked Paid!', 'success');
+          refresh();
+        } catch (error) {
+          toast(error.message || 'Could not confirm payment', 'error');
+          setBusy(button, false);
+        }
+      });
+    });
+
+    container.querySelectorAll('[data-open-trip]').forEach((button) => {
+      button.addEventListener('click', (event) => {
+        event.stopPropagation();
+        navigate(`/trip?id=${button.dataset.openTrip}`);
+      });
+    });
+
+    container.querySelectorAll('[data-trip]').forEach((card) => {
+      card.addEventListener('click', (event) => {
+        if (event.target.closest('button')) return;
+        navigate(`/trip?id=${card.dataset.trip}`);
+      });
     });
 
     container.querySelectorAll('[data-view-rider-receipt]').forEach((button) => {
@@ -559,7 +736,7 @@ export default function riderView(container) {
   });
 
   refresh();
-  refreshTimer = setInterval(refresh, 20000);
+  refreshTimer = setInterval(refresh, 5000);
 
   return {
     destroy() {
